@@ -28,6 +28,12 @@ pub(crate) async fn register(
     });
 }
 
+/// The form every hostname is stored and compared in: DNS names are
+/// case-insensitive and may end with the root dot.
+pub(crate) fn normalize_host(host: &str) -> String {
+    host.trim_end_matches('.').to_ascii_lowercase()
+}
+
 pub(crate) fn allowed_suffix(domain: &str, suffixes: &[String]) -> bool {
     if suffixes.is_empty() {
         return true;

@@ -363,6 +363,7 @@ fn start_relay_until(
             acme_renew_days_before_expiry: 30,
             auth_handler,
             h2_keepalive,
+            sni_passthrough: Vec::new(),
         };
         // Records why the relay stopped, so dependent tests fail with a reason.
         let shutdown = async {
@@ -817,6 +818,20 @@ async fn stop_alone_releases_forwarded_connections() -> Result<()> {
         .expect("run() should not panic")
         .expect("run() should return Ok after stop()");
     assert_no_acme_activity();
+    Ok(())
+}
+
+/// Routing is by the full registered domain: the same client id under another
+/// suffix, never allowlisted or authorized for it, does not reach the agent.
+#[tokio::test(flavor = "multi_thread")]
+async fn other_domain_suffix_does_not_reach_the_agent() -> Result<()> {
+    let (_echo, client, pub_port, sni, _run) = setup(false).await?;
+    let (id, _) = sni.split_once('.').expect("sni has a suffix");
+
+    assert!(probe(pub_port, &sni.to_uppercase()).await.is_ok());
+    assert!(probe(pub_port, &format!("{id}.other.test")).await.is_err());
+
+    client.stop();
     Ok(())
 }
 
