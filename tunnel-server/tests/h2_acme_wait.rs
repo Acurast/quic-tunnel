@@ -2,8 +2,9 @@
 //! registered for challenges, a silent one is dropped by PING liveness.
 
 use std::{
+    collections::HashSet,
     net::{Ipv4Addr, TcpListener as StdTcpListener, UdpSocket as StdUdpSocket},
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -29,12 +30,17 @@ type CtrlReq = (
     h2::server::SendResponse<Bytes>,
 );
 
-/// A port free for both TCP and UDP, since the relay binds both on the API port.
+/// A port free for both TCP and UDP, since the relay binds both on the API port,
+/// never handed to two callers in this process. Still racy against other processes.
 fn free_port() -> u16 {
+    static TAKEN: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+    let taken = TAKEN.get_or_init(Default::default);
     for _ in 0..100 {
         let tcp = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind tcp");
         let port = tcp.local_addr().expect("local_addr").port();
-        if StdUdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+        if StdUdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
+            && taken.lock().unwrap_or_else(|e| e.into_inner()).insert(port)
+        {
             return port;
         }
     }
@@ -61,6 +67,7 @@ fn relay_config(api_port: u16, pub_port: u16) -> ServerConfig {
         acme_renew_days_before_expiry: 30,
         auth_handler: None,
         h2_keepalive: KEEPALIVE,
+        sni_passthrough: Vec::new(),
     }
 }
 

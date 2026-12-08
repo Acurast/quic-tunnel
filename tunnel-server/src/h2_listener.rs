@@ -10,8 +10,8 @@ use tunnel_common::{
 
 use crate::admission::{AUTH_EXCHANGE_TIMEOUT, Admission, KEY_AUTH_TIMEOUT};
 use crate::util::{
-    allowed_suffix, custom_data_from_cert, pubkey_from_cert, recover_identity_pubkey, register,
-    txt_authorizes,
+    allowed_suffix, custom_data_from_cert, normalize_host, pubkey_from_cert,
+    recover_identity_pubkey, register, txt_authorizes,
 };
 use crate::{
     Agent, ListenerCtx, PendingAlpnConn, PendingAlpnMap, pending_alpn_insert, pending_alpn_remove,
@@ -176,7 +176,7 @@ async fn handle_h2_connection(
         let _ = h2_conn.await;
     });
 
-    let id = match tokio::time::timeout(
+    let domain = match tokio::time::timeout(
         AUTH_EXCHANGE_TIMEOUT,
         h2_auth_exchange(
             &mut h2_sender,
@@ -210,7 +210,7 @@ async fn handle_h2_connection(
     // Liveness from here on, including the ACME wait: a dead peer fails the PING
     // and aborting the driver fails every pending request.
     let conn_abort = conn_task.abort_handle();
-    let agent_id = id.clone();
+    let agent_domain = domain.clone();
     let supervisor = tokio::spawn(async move {
         let mut conn_task = conn_task;
         let Some(ping_pong) = ping_pong else {
@@ -220,14 +220,16 @@ async fn handle_h2_connection(
         tokio::select! {
             _ = &mut conn_task => {}
             cause = h2_ping_loop(ping_pong, keepalive) => {
-                warn!("H2: {} ({}): {}, dropping the connection", agent_id, remote, cause);
+                warn!("H2: {} ({}): {}, dropping the connection", agent_domain, remote, cause);
                 conn_task.abort();
             }
         }
     });
 
     let key_auth =
-        match tokio::time::timeout(KEY_AUTH_TIMEOUT, h2_read_key_auth(&mut h2_sender, &id)).await {
+        match tokio::time::timeout(KEY_AUTH_TIMEOUT, h2_read_key_auth(&mut h2_sender, &domain))
+            .await
+        {
             Ok(Some(k)) => k,
             Ok(None) => {
                 conn_abort.abort();
@@ -236,7 +238,7 @@ async fn handle_h2_connection(
             Err(_) => {
                 warn!(
                     "H2: {} did not answer /_ctrl/key_auth within {:?}",
-                    id, KEY_AUTH_TIMEOUT
+                    domain, KEY_AUTH_TIMEOUT
                 );
                 conn_abort.abort();
                 return None;
@@ -245,7 +247,7 @@ async fn handle_h2_connection(
 
     // Outside every deadline above: blocks for as long as ACME finalize takes.
     if !key_auth.is_empty()
-        && h2_acme_wait(&mut h2_sender, &id, &ctx.pending)
+        && h2_acme_wait(&mut h2_sender, &domain, &ctx.pending)
             .await
             .is_none()
     {
@@ -254,7 +256,7 @@ async fn handle_h2_connection(
     }
 
     // Awaiting the supervisor is what unregisters the agent on disconnect.
-    register(&ctx.agents, id, Agent::H2(h2_sender), async move {
+    register(&ctx.agents, domain, Agent::H2(h2_sender), async move {
         let _ = supervisor.await;
     })
     .await;
@@ -329,7 +331,7 @@ async fn raise_windows(conn: &mut H2Conn) -> bool {
 
 /// Reads and verifies the peer's identity: the announced domain, the recoverable
 /// signature binding it, the suffix allowlist and the DNS TXT authorization.
-/// Returns the `client_id`.
+/// Returns the normalized domain, which the agent is registered and routed under.
 async fn h2_auth_exchange(
     sender: &mut h2::client::SendRequest<bytes::Bytes>,
     remote: SocketAddr,
@@ -449,14 +451,14 @@ async fn h2_auth_exchange(
         }
     }
 
-    Some(id)
+    Some(normalize_host(&domain))
 }
 
 /// Step 3: `GET /_ctrl/key_auth` — empty means the client's cert is cached,
 /// non-empty means an ACME challenge is in progress.
 async fn h2_read_key_auth(
     sender: &mut h2::client::SendRequest<bytes::Bytes>,
-    id: &str,
+    domain: &str,
 ) -> Option<Vec<u8>> {
     let req = http::Request::builder()
         .method("GET")
@@ -466,14 +468,14 @@ async fn h2_read_key_auth(
     let (resp_future, _) = match sender.send_request(req, true) {
         Ok(r) => r,
         Err(e) => {
-            warn!("H2: failed to send /_ctrl/key_auth for {}: {}", id, e);
+            warn!("H2: failed to send /_ctrl/key_auth for {}: {}", domain, e);
             return None;
         }
     };
     match collect_h2_body(resp_future.await.ok()?.into_body(), MAX_CTRL_FRAME).await {
         Ok(b) => Some(b.to_vec()),
         Err(e) => {
-            warn!("H2: failed to read key_auth body from {}: {}", id, e);
+            warn!("H2: failed to read key_auth body from {}: {}", domain, e);
             None
         }
     }
@@ -484,10 +486,10 @@ async fn h2_read_key_auth(
 /// long-polls `GET /_ctrl/done`, held open until ACME finalize completes.
 async fn h2_acme_wait(
     sender: &mut h2::client::SendRequest<bytes::Bytes>,
-    id: &str,
+    domain: &str,
     pending: &PendingAlpnMap,
 ) -> Option<()> {
-    let token = pending_alpn_insert(pending, id, PendingAlpnConn::H2(sender.clone()));
+    let token = pending_alpn_insert(pending, domain, PendingAlpnConn::H2(sender.clone()));
     let req = http::Request::builder()
         .method("GET")
         .uri("/_ctrl/done")
@@ -496,14 +498,14 @@ async fn h2_acme_wait(
     let (resp_future, _) = match sender.send_request(req, true) {
         Ok(r) => r,
         Err(e) => {
-            warn!("H2: failed to send /_ctrl/done for {}: {}", id, e);
-            pending_alpn_remove(pending, id, token);
+            warn!("H2: failed to send /_ctrl/done for {}: {}", domain, e);
+            pending_alpn_remove(pending, domain, token);
             return None;
         }
     };
     if let Err(e) = resp_future.await {
-        warn!("H2: /_ctrl/done response failed for {}: {}", id, e);
+        warn!("H2: /_ctrl/done response failed for {}: {}", domain, e);
     }
-    pending_alpn_remove(pending, id, token);
+    pending_alpn_remove(pending, domain, token);
     Some(())
 }
