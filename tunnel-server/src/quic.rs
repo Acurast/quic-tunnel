@@ -5,8 +5,8 @@ use tunnel_common::{CLOSE_TIMEOUT, REJECT_UNAUTHORIZED, ctrl_read, ctrl_write};
 
 use crate::admission::{AUTH_EXCHANGE_TIMEOUT, Admission, KEY_AUTH_TIMEOUT};
 use crate::util::{
-    allowed_suffix, custom_data_from_cert, pubkey_from_cert, recover_identity_pubkey, register,
-    txt_authorizes,
+    allowed_suffix, custom_data_from_cert, normalize_host, pubkey_from_cert,
+    recover_identity_pubkey, register, txt_authorizes,
 };
 use crate::{
     Agent, ListenerCtx, PendingAlpnConn, PendingAlpnMap, pending_alpn_insert, pending_alpn_remove,
@@ -78,7 +78,7 @@ async fn handle_quic_connection(
     };
     debug!("QUIC: {} starting control exchange", remote);
 
-    let (mut ctrl_send, mut ctrl_recv, id) =
+    let (mut ctrl_send, mut ctrl_recv, domain) =
         match tokio::time::timeout(AUTH_EXCHANGE_TIMEOUT, async {
             let (ctrl_send, mut ctrl_recv) = match conn.accept_bi().await {
                 Ok(s) => s,
@@ -90,7 +90,7 @@ async fn handle_quic_connection(
                     return None;
                 }
             };
-            let id = quic_auth_exchange(
+            let domain = quic_auth_exchange(
                 &conn,
                 &mut ctrl_recv,
                 remote,
@@ -99,7 +99,7 @@ async fn handle_quic_connection(
                 &ctx.resolver,
             )
             .await?;
-            Some((ctrl_send, ctrl_recv, id))
+            Some((ctrl_send, ctrl_recv, domain))
         })
         .await
         {
@@ -126,20 +126,20 @@ async fn handle_quic_connection(
     let key_auth = match tokio::time::timeout(KEY_AUTH_TIMEOUT, ctrl_read(&mut ctrl_recv)).await {
         Ok(Ok(k)) => k,
         Ok(Err(e)) => {
-            warn!("QUIC: failed to read key_auth from {}: {}", id, e);
+            warn!("QUIC: failed to read key_auth from {}: {}", domain, e);
             return None;
         }
         Err(_) => {
             warn!(
                 "QUIC: {} did not send key_auth within {:?}",
-                id, KEY_AUTH_TIMEOUT
+                domain, KEY_AUTH_TIMEOUT
             );
             return None;
         }
     };
 
     if !key_auth.is_empty() {
-        quic_acme_wait(&conn, &mut ctrl_send, &mut ctrl_recv, &id, &ctx.pending).await?;
+        quic_acme_wait(&conn, &mut ctrl_send, &mut ctrl_recv, &domain, &ctx.pending).await?;
     }
     drop((ctrl_send, ctrl_recv));
 
@@ -149,13 +149,13 @@ async fn handle_quic_connection(
             let _ = conn.closed().await;
         }
     };
-    register(&ctx.agents, id, Agent::Quic(conn), done).await;
+    register(&ctx.agents, domain, Agent::Quic(conn), done).await;
     Some(())
 }
 
 /// Reads and verifies the peer's identity: the announced domain, the recoverable
 /// signature binding it, the suffix allowlist and the DNS TXT authorization.
-/// Returns the `client_id`. The key-auth frame is read by the caller.
+/// Returns the normalized domain, which the agent is registered and routed under. The key-auth frame is read by the caller.
 async fn quic_auth_exchange(
     conn: &quinn::Connection,
     ctrl_recv: &mut quinn::RecvStream,
@@ -255,7 +255,7 @@ async fn quic_auth_exchange(
         }
     }
 
-    Some(id)
+    Some(normalize_host(&domain))
 }
 
 /// Services the client's TLS-ALPN-01 challenge: registers the connection so
@@ -265,20 +265,20 @@ async fn quic_acme_wait(
     conn: &quinn::Connection,
     ctrl_send: &mut quinn::SendStream,
     ctrl_recv: &mut quinn::RecvStream,
-    id: &str,
+    domain: &str,
     pending: &PendingAlpnMap,
 ) -> Option<()> {
-    let token = pending_alpn_insert(pending, id, PendingAlpnConn::Quic(conn.clone()));
+    let token = pending_alpn_insert(pending, domain, PendingAlpnConn::Quic(conn.clone()));
     // ACK so client knows it can start handling ALPN challenge streams
     if let Err(e) = ctrl_write(ctrl_send, b"ack").await {
-        warn!("QUIC: failed to send ACK to {}: {}", id, e);
-        pending_alpn_remove(pending, id, token);
+        warn!("QUIC: failed to send ACK to {}: {}", domain, e);
+        pending_alpn_remove(pending, domain, token);
         return None;
     }
     // Wait for client to signal ACME finalize is complete
     if let Err(e) = ctrl_read(ctrl_recv).await {
-        warn!("QUIC: failed to read done signal from {}: {}", id, e);
+        warn!("QUIC: failed to read done signal from {}: {}", domain, e);
     }
-    pending_alpn_remove(pending, id, token);
+    pending_alpn_remove(pending, domain, token);
     Some(())
 }

@@ -6,8 +6,8 @@ use crate::public::TUNNEL_OPEN_TIMEOUT;
 use crate::{PendingAlpnConn, PendingAlpnMap, ServerChallenge};
 
 /// Handles one ACME TLS-ALPN-01 challenge connection for the already-extracted
-/// SNI `host`: serves the server's own challenge when it matches, otherwise
-/// proxies the raw TLS bytes to the tunnel client registered for it.
+/// normalized SNI `host`: serves the server's own challenge when it matches,
+/// otherwise proxies the raw TLS bytes to the tunnel client registered for it.
 pub(crate) async fn handle_acme(
     mut tcp: TcpStream,
     host: &str,
@@ -18,7 +18,7 @@ pub(crate) async fn handle_acme(
     {
         let guard = server_challenge.lock().await;
         if let Some((domain, acceptor)) = guard.as_ref() {
-            if host == domain.as_str() {
+            if host == domain {
                 let acceptor = acceptor.clone();
                 drop(guard);
                 debug!("ALPN: serving server's own challenge for {}", host);
@@ -28,23 +28,22 @@ pub(crate) async fn handle_acme(
         }
     }
 
-    let client_id = host.split('.').next()?;
-    debug!("ALPN: challenge for client_id={}", client_id);
+    debug!("ALPN: challenge for {}", host);
 
-    let conn = pending.get(client_id)?.conn.clone();
+    let conn = pending.get(host)?.conn.clone();
     match conn {
         PendingAlpnConn::Quic(qconn) => {
             let (send, recv) =
                 match tokio::time::timeout(TUNNEL_OPEN_TIMEOUT, qconn.open_bi()).await {
                     Ok(Ok(s)) => s,
                     Ok(Err(e)) => {
-                        error!("ALPN: failed to open QUIC stream for {}: {}", client_id, e);
+                        error!("ALPN: failed to open QUIC stream for {}: {}", host, e);
                         return None;
                     }
                     Err(_) => {
                         warn!(
                             "ALPN: opening a QUIC stream for {} timed out after {:?}",
-                            client_id, TUNNEL_OPEN_TIMEOUT
+                            host, TUNNEL_OPEN_TIMEOUT
                         );
                         return None;
                     }
@@ -61,20 +60,20 @@ pub(crate) async fn handle_acme(
             let (resp_future, send) = match sender.send_request(req, false) {
                 Ok(r) => r,
                 Err(e) => {
-                    error!("ALPN: H2 send_request failed for {}: {}", client_id, e);
+                    error!("ALPN: H2 send_request failed for {}: {}", host, e);
                     return None;
                 }
             };
             let body = match tokio::time::timeout(TUNNEL_OPEN_TIMEOUT, resp_future).await {
                 Ok(Ok(r)) => r.into_body(),
                 Ok(Err(e)) => {
-                    error!("ALPN: H2 stream for {} failed: {}", client_id, e);
+                    error!("ALPN: H2 stream for {} failed: {}", host, e);
                     return None;
                 }
                 Err(_) => {
                     warn!(
                         "ALPN: opening an H2 stream for {} timed out after {:?}",
-                        client_id, TUNNEL_OPEN_TIMEOUT
+                        host, TUNNEL_OPEN_TIMEOUT
                     );
                     return None;
                 }

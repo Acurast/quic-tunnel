@@ -37,6 +37,7 @@ use tunnel_common::{QUIC_KEEP_ALIVE_INTERVAL, QUIC_MAX_IDLE_TIMEOUT};
 
 type ServerChallenge = Arc<tokio::sync::Mutex<Option<(String, tokio_rustls::TlsAcceptor)>>>;
 
+/// Agents by their normalized registered domain, the full SNI they serve.
 type AgentMap = Arc<DashMap<String, AgentPool>>;
 
 #[derive(Clone)]
@@ -81,6 +82,7 @@ impl Default for AgentPool {
 /// Tracks in-progress ACME TLS-ALPN-01 challenges. When Let's Encrypt connects
 /// to port 443, we proxy the raw TCP bytes through the registered tunnel to the
 /// client, which terminates the TLS handshake and presents the ALPN cert.
+/// Keyed by the normalized registered domain.
 type PendingAlpnMap = Arc<DashMap<String, PendingAlpn>>;
 
 /// One registered challenge connection, tagged so a reconnecting client's entry
@@ -98,16 +100,16 @@ enum PendingAlpnConn {
 
 static PENDING_ALPN_TOKEN: AtomicU64 = AtomicU64::new(0);
 
-/// Registers `conn` for `client_id`, returning the token identifying this entry.
-fn pending_alpn_insert(pending: &PendingAlpnMap, client_id: &str, conn: PendingAlpnConn) -> u64 {
+/// Registers `conn` for `domain`, returning the token identifying this entry.
+fn pending_alpn_insert(pending: &PendingAlpnMap, domain: &str, conn: PendingAlpnConn) -> u64 {
     let token = PENDING_ALPN_TOKEN.fetch_add(1, Ordering::Relaxed);
-    pending.insert(client_id.to_string(), PendingAlpn { token, conn });
+    pending.insert(domain.to_string(), PendingAlpn { token, conn });
     token
 }
 
-/// Removes `client_id`'s entry only while it is still the one `token` identifies.
-fn pending_alpn_remove(pending: &PendingAlpnMap, client_id: &str, token: u64) {
-    pending.remove_if(client_id, |_, entry| entry.token == token);
+/// Removes `domain`'s entry only while it is still the one `token` identifies.
+fn pending_alpn_remove(pending: &PendingAlpnMap, domain: &str, token: u64) {
+    pending.remove_if(domain, |_, entry| entry.token == token);
 }
 
 /// State every accepted agent connection needs, shared by both listeners.
@@ -119,6 +121,11 @@ struct ListenerCtx {
     auth_handler: Option<AuthHandler>,
     resolver: Arc<hickory_resolver::TokioAsyncResolver>,
 }
+
+/// Where the ACME-managed cert is kept when `ServerConfig::cert_path` is `None`.
+pub const DEFAULT_ACME_CERT_PATH: &str = "server_cert.pem";
+/// Where the key of the ACME-managed cert is kept when `ServerConfig::key_path` is `None`.
+pub const DEFAULT_ACME_KEY_PATH: &str = "server.key";
 
 pub struct ServerConfig {
     pub bind_addr: String,
@@ -132,11 +139,11 @@ pub struct ServerConfig {
     /// allowlist is disabled and all client domains are accepted.
     pub domain_suffixes: Vec<String>,
     /// Path to PEM certificate chain. When `acme_domain` is set this is where the
-    /// provisioned cert is written/read (defaults to `"server_cert.pem"`); without
+    /// provisioned cert is written/read (defaults to [`DEFAULT_ACME_CERT_PATH`]); without
     /// `acme_domain` the cert is used as-is with no auto-renewal.
     pub cert_path: Option<String>,
-    /// Path to PEM private key matching `cert_path` (defaults to `"server.key"` when
-    /// `acme_domain` is set and `cert_path` is `None`).
+    /// Path to PEM private key matching `cert_path` (defaults to
+    /// [`DEFAULT_ACME_KEY_PATH`] when `acme_domain` is set and `cert_path` is `None`).
     pub key_path: Option<String>,
     /// Server domain for ACME TLS-ALPN-01 provisioning (e.g. `"relay.example.com"`).
     /// When set, the cert at `cert_path` is server-managed and auto-renewed.
@@ -160,6 +167,19 @@ pub struct ServerConfig {
     /// PING liveness for H2 agent connections; QUIC agents have the transport's
     /// own keep-alive.
     pub h2_keepalive: H2KeepAlive,
+    /// Hostnames whose public connections are passed through unchanged to another
+    /// server, which terminates TLS itself (e.g. a relay on the same host using
+    /// this server's ACME cert). Everything for such a hostname, ACME challenges
+    /// included, goes to the target, except this server's own challenge while it
+    /// provisions `acme_domain`.
+    pub sni_passthrough: Vec<SniPassthrough>,
+}
+
+/// Public connections whose TLS SNI is `hostname` go, byte for byte, to `target`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SniPassthrough {
+    pub hostname: String,
+    pub target: std::net::SocketAddr,
 }
 
 /// Bounds the memory an unauthenticated QUIC peer can park; the client itself
@@ -207,6 +227,25 @@ fn quic_transport_config() -> Result<quinn::TransportConfig> {
     Ok(transport)
 }
 
+/// `passthrough` with normalized hostnames; an empty hostname is refused.
+fn normalized_passthrough(passthrough: &[SniPassthrough]) -> Result<Vec<SniPassthrough>> {
+    passthrough
+        .iter()
+        .map(|p| {
+            let hostname = util::normalize_host(&p.hostname);
+            anyhow::ensure!(
+                !hostname.is_empty(),
+                "SNI passthrough to {} has an empty hostname",
+                p.target
+            );
+            Ok(SniPassthrough {
+                hostname,
+                target: p.target,
+            })
+        })
+        .collect()
+}
+
 /// Runs the relay until its public listener ends.
 pub async fn run(config: ServerConfig) -> Result<()> {
     run_until(config, std::future::pending()).await
@@ -215,6 +254,7 @@ pub async fn run(config: ServerConfig) -> Result<()> {
 /// [`run`] that also returns once `shutdown` resolves, closing the QUIC
 /// endpoint first so agents fail over at once instead of timing out.
 pub async fn run_until(config: ServerConfig, shutdown: impl Future<Output = ()>) -> Result<()> {
+    let passthrough = normalized_passthrough(&config.sni_passthrough)?;
     // Err means another caller already installed a provider.
     let _ = rustls::crypto::ring::default_provider().install_default();
     let api_addr = format!("{}:{}", config.bind_addr, config.api_port);
@@ -237,15 +277,29 @@ pub async fn run_until(config: ServerConfig, shutdown: impl Future<Output = ()>)
     // Accept before cert selection: the server's own challenge must be serviced
     // while provision_acme_cert() runs, or a cold provision deadlocks.
     let pub_listener = TcpListener::bind(&pub_addr).await?;
+    for passthrough in &passthrough {
+        info!(
+            "ROUTER: passing {} through to {}",
+            passthrough.hostname, passthrough.target
+        );
+    }
     let mut pub_handle = AbortOnDrop(tokio::spawn(public::run_public_listener(
         pub_listener,
         agents.clone(),
         pending_alpn.clone(),
         server_challenge.clone(),
+        Arc::new(passthrough),
     )));
 
     let cert_paths = cert::determine_cert(&config, &server_challenge).await?;
-    let server_tls = cert::build_server_tls_config(&config, &cert_paths, &server_challenge)?;
+    let (server_tls, renewing_resolver) =
+        cert::build_server_tls_config(&config, &cert_paths, &server_challenge)?;
+    let _renewal_handle = renewing_resolver.map(|resolver| {
+        AbortOnDrop(tokio::spawn(cert::run_renewal_checks(
+            resolver,
+            cert::RENEWAL_CHECK_INTERVAL,
+        )))
+    });
 
     let mut quic_server_config = quinn::ServerConfig::with_crypto(Arc::new(
         quinn::crypto::rustls::QuicServerConfig::try_from(server_tls.clone())?,
